@@ -16,6 +16,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include <mem/functions.h>
+#include <mem/ptr.h>
 #include <mem/state.h>
 
 #include <util/align.h>
@@ -27,6 +28,11 @@
 #include <mutex>
 #include <utility>
 
+#ifdef TRACY_ENABLE
+#include <tracy/Tracy.hpp>
+const char *guest_memory_pool_name = "Guest Memory";
+#endif
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
@@ -36,7 +42,6 @@
 #include <unistd.h>
 #endif
 
-constexpr uint32_t STANDARD_PAGE_SIZE = KiB(4);
 constexpr size_t TOTAL_MEM_SIZE = GiB(4);
 constexpr bool LOG_PROTECT = false;
 #ifdef NDEBUG
@@ -161,6 +166,9 @@ bool is_valid_addr_len(const MemState &state, Address addr, uint32_t len) {
     // An empty range reads nothing
     if (len == 0)
         return true;
+    // The null pages are reserved, not guest memory
+    if (addr < state.host_page_size)
+        return false;
     const uint64_t end = static_cast<uint64_t>(addr) + len;
     if (end > (UINT64_C(1) << 32))
         return false;
@@ -169,7 +177,69 @@ bool is_valid_addr_len(const MemState &state, Address addr, uint32_t len) {
     return state.allocator.free_slot_count(start_page, end_page) == 0;
 }
 
+// The bytes from addr to the end of its page, at most left
+static uint32_t page_chunk(Address addr, uint32_t left) {
+    return std::min(left, STANDARD_PAGE_SIZE - addr % STANDARD_PAGE_SIZE);
+}
+
+uint32_t host_run_len(const MemState &state, Address addr, uint32_t size) {
+    if (!state.use_page_table)
+        return size;
+    // Pages with the same table entry are one run of host memory
+    const uint32_t first_page = addr / STANDARD_PAGE_SIZE;
+    uint32_t len = page_chunk(addr, size);
+    for (uint32_t page = first_page + 1; len < size && page < TOTAL_MEM_SIZE / STANDARD_PAGE_SIZE && state.page_table[page] == state.page_table[first_page]; page++)
+        len += std::min(size - len, STANDARD_PAGE_SIZE);
+    return len;
+}
+
+bool copy_from_guest(const MemState &state, void *dst, Address src, uint32_t size) {
+    if (!is_valid_addr_len(state, src, size))
+        return false;
+    // Each page can have its own host memory
+    for (uint32_t copied = 0; copied < size;) {
+        const Address addr = src + copied;
+        const uint32_t count = page_chunk(addr, size - copied);
+        std::memcpy(static_cast<uint8_t *>(dst) + copied, Ptr<const uint8_t>(addr).get(state), count);
+        copied += count;
+    }
+    return true;
+}
+
+bool copy_to_guest(const MemState &state, Address dst, const void *src, uint32_t size) {
+    for (uint32_t copied = 0; copied < size;) {
+        const Address addr = dst + copied;
+        const uint32_t count = page_chunk(addr, size - copied);
+        if (!is_valid_addr_len(state, addr, count))
+            return false;
+        std::memcpy(Ptr<uint8_t>(addr).get(state), static_cast<const uint8_t *>(src) + copied, count);
+        copied += count;
+    }
+    return true;
+}
+
+int strncpy_from_guest(const MemState &state, char *dst, Address src, uint32_t max) {
+    for (uint32_t copied = 0; copied < max;) {
+        const Address addr = src + copied;
+        const uint32_t count = page_chunk(addr, max - copied);
+        if (!is_valid_addr_len(state, addr, count))
+            return -1;
+        const char *const chunk = Ptr<const char>(addr).get(state);
+        if (const void *const end = std::memchr(chunk, '\0', count)) {
+            const uint32_t length = static_cast<uint32_t>(static_cast<const char *>(end) - chunk);
+            std::memcpy(dst + copied, chunk, length + 1);
+            return static_cast<int>(copied + length);
+        }
+        std::memcpy(dst + copied, chunk, count);
+        copied += count;
+    }
+    return static_cast<int>(max);
+}
+
 static Address alloc_inner(MemState &state, uint32_t start_page, uint32_t page_count, const char *name, const bool force) {
+    // No pages, from a size of 0 or one that wrapped when rounded up to pages, would reserve nothing
+    if (page_count == 0)
+        return 0;
     int page_num;
     if (force) {
         if (state.allocator.allocate_at(start_page, page_count) < 0) {
@@ -209,37 +279,58 @@ static Address alloc_inner(MemState &state, uint32_t start_page, uint32_t page_c
         state.page_name_map.emplace(page_num, name);
     }
 
+#ifdef TRACY_ENABLE
+    if (TracyIsConnected) {
+        TracyAllocN(reinterpret_cast<void *>(static_cast<uintptr_t>(addr)), size, guest_memory_pool_name);
+        const uint32_t total_allocated = (state.allocator.max_offset * STANDARD_PAGE_SIZE) - mem_available(state);
+        TracyPlotConfig("Game Memory: Total Allocated", tracy::PlotFormatType::Memory, true, true, 0);
+        TracyPlot("Game Memory: Total Allocated", static_cast<int64_t>(total_allocated));
+    }
+#endif
+
     return addr;
 }
 
 Address alloc_aligned(MemState &state, uint32_t size, const char *name, unsigned int alignment, Address start_addr) {
     if (alignment == 0)
         return alloc(state, size, name, start_addr);
+    // A size and an alignment that together don't fit the address space can't be given
+    constexpr uint32_t MAX_SIZE = UINT32_MAX - STANDARD_PAGE_SIZE + 1;
+    if (size > MAX_SIZE || alignment > MAX_SIZE - size)
+        return 0;
     const std::lock_guard<std::mutex> lock(state.generation_mutex);
-    size += alignment;
-    const uint32_t page_count = align(size, STANDARD_PAGE_SIZE) / STANDARD_PAGE_SIZE;
-    const Address addr = alloc_inner(state, start_addr / STANDARD_PAGE_SIZE, page_count, name, false);
-    const Address align_addr = align(addr, alignment);
-    const uint32_t page_num = addr / STANDARD_PAGE_SIZE;
-    const uint32_t align_page_num = align_addr / STANDARD_PAGE_SIZE;
-
-    if (page_num != align_page_num) {
-        AllocMemPage &page = state.alloc_table[page_num];
-        AllocMemPage &align_page = state.alloc_table[align_page_num];
-        const uint32_t remnant_front = align_page_num - page_num;
-        state.allocator.free(page_num, remnant_front);
-        page.allocated = 0;
-        align_page.allocated = 1;
-        align_page.size = page.size - remnant_front;
-    }
-
-    return align_addr;
+    // The padded size only finds room for the aligned block, which is the only part that gets allocated
+    uint32_t padded_page_count = align(size + alignment, STANDARD_PAGE_SIZE) / STANDARD_PAGE_SIZE;
+    const int page_num = state.allocator.allocate_from(start_addr / STANDARD_PAGE_SIZE, padded_page_count, false);
+    if (page_num < 0)
+        return 0;
+    state.allocator.free(page_num, padded_page_count);
+    const Address align_addr = align(static_cast<Address>(page_num) * STANDARD_PAGE_SIZE, alignment);
+    // An empty block keeps one page
+    const uint32_t page_count = std::max(align(size, STANDARD_PAGE_SIZE) / STANDARD_PAGE_SIZE, 1U);
+    return alloc_inner(state, align_addr / STANDARD_PAGE_SIZE, page_count, name, true);
 }
 
 static void align_to_page(MemState &state, Address &addr, Address &size) {
     const Address end = align(addr + size, STANDARD_PAGE_SIZE);
     addr = align_down(addr, STANDARD_PAGE_SIZE);
     size = end - addr;
+}
+
+static void note_protected_pages(MemState &state, Address addr, uint32_t size, bool is_protected) {
+    if (size == 0)
+        return;
+    const Address first = align_down(addr, state.host_page_size);
+    const Address last = align_down(addr + size - 1, state.host_page_size);
+    const std::lock_guard<std::mutex> lock(state.protected_pages_mutex);
+    for (Address page = first;; page += state.host_page_size) {
+        if (is_protected)
+            state.protected_pages.insert(page);
+        else
+            state.protected_pages.erase(page);
+        if (page == last)
+            break;
+    }
 }
 
 void unprotect_inner(MemState &state, Address addr, uint32_t size) {
@@ -258,13 +349,18 @@ void unprotect_inner(MemState &state, Address addr, uint32_t size) {
     DWORD old_protect = 0;
     const BOOL ret = VirtualProtect(aligned_start, aligned_size, PAGE_READWRITE, &old_protect);
     LOG_CRITICAL_IF(!ret, "VirtualAlloc failed: {}", get_error_msg());
+    if (ret)
+        note_protected_pages(state, addr, size, false);
 #else
     const int ret = mprotect(aligned_start, aligned_size, PROT_READ | PROT_WRITE);
     LOG_CRITICAL_IF(ret == -1, "mprotect failed: {}", get_error_msg());
+    if (ret != -1)
+        note_protected_pages(state, addr, size, false);
 #endif
 }
 
 void protect_inner(MemState &state, Address addr, uint32_t size, const MemPerm perm) {
+    note_protected_pages(state, addr, size, true);
     uint8_t *addr_ptr = state.use_page_table ? state.page_table[addr / KiB(4)] : state.memory.get();
 
     uint8_t *target = &addr_ptr[addr];
@@ -292,7 +388,7 @@ bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcep
     if (fault_addr < memory_addr || fault_addr >= memory_addr + TOTAL_MEM_SIZE) {
         if (state.use_page_table) {
             // this may come from an external mapping
-            uint64_t addr_val = std::bit_cast<uint64_t>(addr);
+            uintptr_t addr_val = std::bit_cast<uintptr_t>(addr);
             auto it = state.external_mapping.lower_bound(addr_val);
             if (it != state.external_mapping.end() && addr_val < it->first + it->second.size) {
                 vaddr = static_cast<Address>(addr_val - it->first + it->second.address);
@@ -311,6 +407,13 @@ bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcep
     }
     if (LOG_PROTECT) {
         fmt::print("Access: {}\n", log_hex(vaddr));
+    }
+
+    {
+        const std::lock_guard<std::mutex> pages_lock(state.protected_pages_mutex);
+        const Address page = align_down(vaddr, state.host_page_size);
+        if (page != 0 && !state.protected_pages.contains(page))
+            return true;
     }
 
     auto it = state.protect_tree.lower_bound(vaddr);
@@ -400,7 +503,7 @@ void add_external_mapping(MemState &mem, Address addr, uint32_t size, uint8_t *a
     if (!mem.use_page_table)
         return;
 
-    uint64_t addr_value = std::bit_cast<uint64_t>(addr_ptr);
+    uintptr_t addr_value = std::bit_cast<uintptr_t>(addr_ptr);
     uint8_t *page_table_entry = addr_ptr - addr;
     uint8_t *original_address = &mem.memory[addr];
     for (int block = 0; block < size / KiB(4); block++) {
@@ -419,7 +522,7 @@ void add_external_mapping(MemState &mem, Address addr, uint32_t size, uint8_t *a
 }
 
 void remove_external_mapping(MemState &mem, uint8_t *addr_ptr, uint32_t size) {
-    uint64_t addr_value = std::bit_cast<uint64_t>(addr_ptr);
+    uintptr_t addr_value = std::bit_cast<uintptr_t>(addr_ptr);
     MemExternalMapping mapping;
     if (mem.use_page_table) {
         const std::unique_lock<std::mutex> lock(mem.protect_mutex);
@@ -492,6 +595,9 @@ Address try_alloc_at(MemState &state, Address address, uint32_t size, const char
 
 Block alloc_block(MemState &mem, uint32_t size, const char *name, Address start_addr) {
     const Address address = alloc(mem, size, name, start_addr);
+    // A failed allocation owns nothing to free
+    if (!address)
+        return Block();
     return Block(address, [&mem](Address stack) {
         free(mem, stack);
     });
@@ -512,6 +618,15 @@ void free(MemState &state, Address address) {
     if (PAGE_NAME_TRACKING) {
         state.page_name_map.erase(page_num);
     }
+
+#ifdef TRACY_ENABLE
+    if (TracyIsConnected) {
+        TracyFreeN(reinterpret_cast<void *>(static_cast<uintptr_t>(page_num) * STANDARD_PAGE_SIZE), guest_memory_pool_name);
+        const uint32_t total_allocated = (state.allocator.max_offset * STANDARD_PAGE_SIZE) - mem_available(state);
+        TracyPlotConfig("Game Memory: Total Allocated", tracy::PlotFormatType::Memory, true, true, 0);
+        TracyPlot("Game Memory: Total Allocated", static_cast<int64_t>(total_allocated));
+    }
+#endif
 
     assert(!state.use_page_table || state.page_table[address / KiB(4)] == state.memory.get());
     const Address region_start = page_num * STANDARD_PAGE_SIZE;

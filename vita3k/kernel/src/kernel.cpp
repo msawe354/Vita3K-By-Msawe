@@ -33,6 +33,8 @@
 #include <SDL3/SDL_mutex.h>
 #include <SDL3/SDL_thread.h>
 
+#include <algorithm>
+#include <limits>
 #include <utility>
 
 int CorenumAllocator::new_corenum() {
@@ -96,6 +98,9 @@ KernelState::KernelState()
 }
 
 bool KernelState::init(MemState &mem, const CallImportFunc &call_import, bool cpu_opt) {
+    self_auth_info.reset();
+    // A new process registers its own libkernel addresses
+    libkernel_addresses = {};
     timers.start();
     corenum_allocator.set_max_core_count(MAX_CORE_COUNT);
     start_tick = rtc_get_ticks(rtc_base_ticks());
@@ -145,31 +150,28 @@ void KernelState::invalidate_jit_cache(Address start, size_t length) {
     }
 }
 
+void KernelState::random_numbers(std::span<uint64_t> out) {
+    const std::lock_guard<std::mutex> lock(random_mutex);
+    // By reference, so the shared generator advances
+    std::ranges::generate(out, std::ref(random_generator));
+}
+
 uint64_t KernelState::process_time_at(uint64_t clock_time) const {
     // The process started at the host clock time start_tick - base_tick.tick
     return clock_time - (start_tick - base_tick.tick);
 }
 
 ThreadStateRef KernelState::get_thread(SceUID thread_id) {
-    ThreadStateRef thread;
-    {
-        const std::lock_guard<std::mutex> lock(mutex);
-        if (const auto it = threads.find(thread_id); it != threads.end())
-            thread = it->second;
-    }
-    // A deleted thread stays in threads until its host thread ends, but guest calls can't find it
-    if (thread && thread->get_status() == ThreadStatus::deleted)
-        return nullptr;
-    return thread;
+    // A deleted thread stays in threads until its host thread ends, but it left the object table
+    return objects.find<ThreadState>(thread_id);
 }
 
-ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, Ptr<const void> entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr) {
+ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, ThreadEntry entry, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr) {
     const SceUID id = get_next_uid();
-    int core_num = corenum_allocator.new_corenum();
-    if (core_num < 0) {
+    const int new_core_num = corenum_allocator.new_corenum();
+    if (new_core_num < 0)
         LOG_ERROR("Out of core number to allocate, use 0");
-        core_num = 0;
-    }
+    const int core_num = std::max(new_core_num, 0);
     CPUStatePtr cpu = init_cpu(cpu_opt, id, static_cast<std::size_t>(core_num), mem);
     if (!cpu)
         return nullptr;
@@ -177,11 +179,18 @@ ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, Ptr<c
     cpu->return_pc = halt_instruction.get() | arm::THUMB_BIT;
     cpu->set_log_code(debugger.watch_code);
     cpu->set_log_mem(debugger.watch_memory);
-    ThreadStateRef thread = Ref<ThreadState>::make(id, *this, mem, std::move(cpu), name, entry_point.address(), init_priority, affinity_mask, stack_size, attr);
+    ThreadStateRef thread = Ref<ThreadState>::make(id, *this, mem, std::move(cpu), name, std::move(entry), init_priority, affinity_mask, stack_size, attr);
+    // A stack size of 0 or no free memory leaves the thread without a stack or TLS
+    if (!thread->stack.get() || !thread->tls.get()) {
+        if (new_core_num >= 0)
+            corenum_allocator.free_corenum(new_core_num);
+        return nullptr;
+    }
 
     {
         const std::lock_guard<std::mutex> lock(mutex);
         threads.emplace(thread->id, thread);
+        objects.add(thread, thread->id);
         // A new thread starts with the debugger's hold every thread has, and sees the pause too
         thread->set_suspended(threads_suspended);
         if (process_exiting)
@@ -209,25 +218,41 @@ Ptr<Ptr<void>> KernelState::get_thread_tls_addr(MemState &mem, SceUID thread_id,
     return thread->tls.get_ptr<Ptr<void>>() + key;
 }
 
+void KernelState::remove_threads() {
+    // In UID order, finding the next thread with mutex held. A thread created meanwhile sees
+    // process_exiting and deletes itself.
+    SceUID last = std::numeric_limits<SceUID>::min();
+    while (true) {
+        ThreadStateRef thread;
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            const auto it = threads.upper_bound(last);
+            if (it == threads.end())
+                return;
+            last = it->first;
+            thread = it->second;
+        }
+        thread->remove();
+    }
+}
+
 void KernelState::request_process_exit(int res, std::optional<AppLaunchRequest> relaunch) {
     {
         const std::lock_guard<std::mutex> lock(mutex);
         if (std::exchange(process_exiting, true))
             return;
-        for (auto &[_, thread] : threads)
-            thread->remove();
     }
+    remove_threads();
     if (process_exit_callback)
         process_exit_callback(res, std::move(relaunch));
 }
 
 void KernelState::process_exit() {
     {
-        std::lock_guard<std::mutex> lock(mutex);
+        const std::lock_guard<std::mutex> lock(mutex);
         process_exiting = true;
-        for (auto &[_, thread] : threads)
-            thread->remove();
     }
+    remove_threads();
 
     std::unique_lock<std::mutex> lock(mutex);
     thread_deleted_cond.wait(lock, [this] { return threads.empty(); });
@@ -235,13 +260,13 @@ void KernelState::process_exit() {
 
 SceUID KernelState::register_thread_event_handler(ThreadEventHandlerRef handler) {
     const std::lock_guard<std::mutex> lock(thread_event_handlers_mutex);
-    thread_event_handlers.push_back(handler);
+    thread_event_handlers.push_back(*handler);
     return objects.add(std::move(handler), get_next_uid());
 }
 
 bool KernelState::unregister_thread_event_handler(ThreadEventHandler &handler) {
     const std::lock_guard<std::mutex> lock(thread_event_handlers_mutex);
-    if (!handler.linked())
+    if (!handler.kernel_link.linked())
         return false;
     handler.deleted = true;
     if (handler.runs == 0)
@@ -274,19 +299,22 @@ void KernelState::deinit(MemState &mem) {
     {
         const std::lock_guard<std::mutex> lock(thread_event_handlers_mutex);
         while (!thread_event_handlers.empty())
-            thread_event_handlers.remove(*thread_event_handlers.begin());
+            thread_event_handlers.remove(thread_event_handlers.front());
     }
     objects.clear();
 
     loaded_modules.clear();
-    loaded_sysmodules.clear();
-    loaded_internal_sysmodules.clear();
+    sysmodules.records = {};
+    sysmodules.ids = {};
+    sysmodules.internal_ids = {};
 
     {
         std::lock_guard<std::mutex> lock(export_nids_mutex);
         export_nids.clear();
         export_nids_by_lib.clear();
         export_nid_owners.clear();
+        var_stubs.clear();
+        libraries = nullptr;
         func_binding_infos.clear();
         var_binding_infos.clear();
         module_uid_by_nid.clear();
@@ -318,16 +346,45 @@ void KernelState::deinit(MemState &mem) {
     process_exiting = false;
 }
 
-SceKernelModuleInfo *KernelState::find_module_by_addr(Address address) {
+void KernelModule::set_state(ModuleState new_state) {
+    state = new_state;
+    switch (new_state) {
+    case ModuleState::loaded:
+    case ModuleState::starting:
+        info.state = SCE_KERNEL_MODULE_STATE_READY;
+        break;
+    case ModuleState::resident:
+        info.state = SCE_KERNEL_MODULE_STATE_STARTED;
+        break;
+    default:
+        info.state = SCE_KERNEL_MODULE_STATE_ENDED;
+        break;
+    }
+}
+
+std::optional<SceKernelModuleInfo> KernelState::find_module_by_addr(Address address) {
     const auto lock = std::lock_guard(mutex);
     for (auto &[_, mod] : loaded_modules) {
         for (auto &seg : mod->info.segments) {
             if (!seg.size)
                 continue;
             if (seg.vaddr.address() <= address && address <= seg.vaddr.address() + seg.memsz) {
-                return &mod->info;
+                return mod->info;
             }
         }
     }
-    return nullptr;
+    return std::nullopt;
+}
+
+bool KernelState::is_read_only_module_range(Address address, uint32_t size) {
+    const auto lock = std::lock_guard(mutex);
+    const uint64_t end = static_cast<uint64_t>(address) + size;
+    for (const auto &[_, mod] : loaded_modules) {
+        for (const auto &seg : mod->info.segments) {
+            const uint64_t seg_start = seg.vaddr.address();
+            if (address < seg_start + seg.memsz && seg_start < end && !(seg.perms & MODULE_SEGMENT_PERM_W))
+                return true;
+        }
+    }
+    return false;
 }

@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 
 struct AllocMemPage {
     uint32_t allocated : 4;
@@ -72,12 +73,14 @@ struct MemState {
     AllocPageTable alloc_table;
     BitmapAllocator allocator;
     ProtectSegmentTrees protect_tree;
+    std::mutex protected_pages_mutex;
+    std::set<Address> protected_pages;
 
     PageNameMap page_name_map;
 
     bool use_page_table = false;
     PageTable page_table;
-    std::map<uint64_t, MemExternalMapping, std::greater<>> external_mapping;
+    std::map<uintptr_t, MemExternalMapping, std::greater<>> external_mapping;
 
     std::atomic_flag invalid_access_logged;
 };
